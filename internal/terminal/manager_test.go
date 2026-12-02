@@ -396,3 +396,10 @@ func TestDockerExecHangupWithUnreadOutputFinishes(t *testing.T) {
 		t.Error("Read after Hangup returned no error")
 	}
 }
+
+func TestSanitizeTerminalSizeKeepsASmallDock(t *testing.T) {
+	cols, rows := sanitizeTerminalSize(30, 8)
+	if cols != 30 || rows != 8 {
+		t.Fatalf("a small dock must keep its size: got %dx%d want 30x8", cols, rows)
+	}
+}

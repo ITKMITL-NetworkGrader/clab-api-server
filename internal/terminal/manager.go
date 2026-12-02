@@ -804,11 +804,13 @@ func (s *Session) terminate(reason string, guard func() bool) {
 	time.AfterFunc(750*time.Millisecond, term.Kill)
 }
 
+// sanitizeTerminalSize keeps a real size, however small: NetGrader I-0011, a docked terminal under 40x12 got the
+// 120x36 default, so nano drew past the visible xterm. Only a missing or absurd size falls back to the default.
 func sanitizeTerminalSize(cols, rows int) (int, int) {
-	if cols < 40 || cols > 400 {
+	if cols < 1 || cols > 400 {
 		cols = DefaultTerminalCols
 	}
-	if rows < 12 || rows > 200 {
+	if rows < 1 || rows > 200 {
 		rows = DefaultTerminalRows
 	}
 	return cols, rows
