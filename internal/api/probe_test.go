@@ -76,7 +76,8 @@ func leftProbes(t *testing.T) string {
 	return dockerOut(t, "ps", "-aq", "--filter", "label=ng.probe=1")
 }
 
-// setupProbeLab makes three throwaway nodes: eth0 is management, eth1 a shared lab segment.
+// setupProbeLab makes three throwaway nodes: eth0 is management, eth1 a shared lab segment. Each
+// can forward, so midNode can stand on the way between the other two.
 func setupProbeLab(t *testing.T) string {
 	image := os.Getenv("PROBE_TEST_IMAGE")
 	if image == "" {
@@ -94,12 +95,14 @@ func setupProbeLab(t *testing.T) string {
 	clean()
 	t.Cleanup(clean)
 	dockerOut(t, "network", "create", "--subnet", "10.99.52.0/24", nets[0])
-	dockerOut(t, "network", "create", "--subnet", "10.99.51.0/24", nets[1])
+	dockerOut(t, "network", "create", "--subnet", "10.99.51.0/24", "--ipv6", "--subnet", "fd00:99::/64", nets[1])
 	for i, node := range nodes {
 		dockerOut(t, "run", "-d", "--name", node, "--network", nets[0], "--cap-add", "NET_ADMIN",
+			"--sysctl", "net.ipv4.ip_forward=1", "--sysctl", "net.ipv4.conf.all.send_redirects=0", "--sysctl", "net.ipv4.conf.default.send_redirects=0",
+			"--sysctl", "net.ipv6.conf.all.disable_ipv6=0", "--sysctl", "net.ipv6.conf.default.disable_ipv6=0", "--sysctl", "net.ipv6.conf.all.forwarding=1",
 			"--label", "containerlab="+probeLab, "--label", "clab-owner=zz-owner", "--label", "clab-node-name="+node,
 			"--entrypoint", "sleep", image, "600")
-		dockerOut(t, "network", "connect", "--ip", fmt.Sprintf("10.99.51.%d", i+2), nets[1], node)
+		dockerOut(t, "network", "connect", "--ip", fmt.Sprintf("10.99.51.%d", i+2), "--ip6", fmt.Sprintf("fd00:99::%d", i+2), nets[1], node)
 	}
 	config.AppConfig.ClabRuntime = "docker"
 	config.AppConfig.ProbeImage = image
@@ -178,16 +181,58 @@ func TestProbeIntegration(t *testing.T) {
 		want(t, ping("e1e2e3e4e5e6e7e8", "10.99.52."+lastOctet(t, tgtNode), tgtNode), true, false)
 	})
 
-	// Not asserted: a macvlan child of eth0 has another name than eth0. Logged for the report.
-	t.Run("macvlan on management", func(t *testing.T) {
+	// A macvlan child of eth0 is not a lab port.
+	t.Run("macvlan on management is not heard", func(t *testing.T) {
 		for node, ip := range map[string]string{srcNode: "10.99.70.2", tgtNode: "10.99.70.3"} {
 			onNode(t, node, "ip link add mv0 link eth0 type macvlan mode bridge && ip addr add "+ip+"/24 dev mv0 && ip link set mv0 up")
 		}
-		status, resp, body := callProbe(r, ping("f1f2f3f4f5f6f7f8", "10.99.70.3", tgtNode))
-		if status != http.StatusOK || resp.Heard == nil {
+		want(t, ping("f1f2f3f4f5f6f7f8", "10.99.70.3", tgtNode), true, false)
+	})
+
+	// From here midNode stands on the way: one port carries both directions, as on a router-on-a-stick.
+	t.Run("the node on the way answers for itself", func(t *testing.T) {
+		want(t, ping("0a0b0c0d0e0f1011", "10.99.51.4", midNode), true, true)
+	})
+
+	t.Run("a node that only forwards is not heard", func(t *testing.T) {
+		onNode(t, srcNode, "ip route add 10.99.8.8 via 10.99.51.4")
+		onNode(t, tgtNode, "ip addr add 10.99.8.8/32 dev lo; ip route add 10.99.51.2/32 via 10.99.51.4")
+		onNode(t, midNode, "ip route add 10.99.8.8 via 10.99.51.3")
+		want(t, ping("1a1b1c1d1e1f2021", "10.99.8.8", midNode), true, false)
+		want(t, ping("2a2b2c2d2e2f3031", "10.99.8.8", tgtNode), true, true)
+		onNode(t, tgtNode, "ip route del 10.99.51.2/32")
+	})
+
+	for i, tunnel := range []string{"gre", "ipip"} {
+		t.Run(tunnel+" tunnel address", func(t *testing.T) {
+			net := fmt.Sprintf("10.99.%d", 80+i)
+			onNode(t, srcNode, "ip link add tun1 type "+tunnel+" local 10.99.51.2 remote 10.99.51.3 ttl 64 && ip addr add "+net+".1/24 dev tun1 && ip link set tun1 up")
+			onNode(t, tgtNode, "ip link add tun1 type "+tunnel+" local 10.99.51.3 remote 10.99.51.2 ttl 64 && ip addr add "+net+".2/24 dev tun1 && ip link set tun1 up")
+			defer onNode(t, srcNode, "ip link del tun1")
+			defer onNode(t, tgtNode, "ip link del tun1")
+			want(t, ping(fmt.Sprintf("3a3b3c3d3e3f40%02x", i), net+".2", tgtNode), true, true)
+			// The outer packets go through midNode, which only forwards them.
+			onNode(t, srcNode, "ip route add 10.99.51.3/32 via 10.99.51.4")
+			onNode(t, tgtNode, "ip route add 10.99.51.2/32 via 10.99.51.4")
+			defer onNode(t, srcNode, "ip route del 10.99.51.3/32")
+			defer onNode(t, tgtNode, "ip route del 10.99.51.2/32")
+			want(t, ping(fmt.Sprintf("4a4b4c4d4e4f50%02x", i), net+".2", midNode), true, false)
+		})
+	}
+
+	t.Run("IPv6", func(t *testing.T) {
+		onNode(t, srcNode, "ip -6 route add fd00:98::1 via fd00:99::4")
+		onNode(t, midNode, "ip -6 route add fd00:98::1 via fd00:99::3")
+		onNode(t, tgtNode, "ip -6 addr add fd00:98::1/128 dev lo && ip -6 route add fd00:99::2/128 via fd00:99::4")
+		want(t, ping("5a5b5c5d5e5f6061", "fd00:98::1", tgtNode), true, true)
+		want(t, ping("6a6b6c6d6e6f7071", "fd00:98::1", midNode), true, false)
+	})
+
+	t.Run("command has a small /tmp", func(t *testing.T) {
+		status, resp, body := callProbe(r, models.ProbeRequest{Node: srcNode, Command: "echo ok > /tmp/x && cat /tmp/x && df -k --output=size /tmp | tail -1"})
+		if status != 200 || resp.ExitCode != 0 || strings.Join(strings.Fields(resp.Stdout), " ") != "ok 16384" {
 			t.Fatalf("status %d: %s", status, body)
 		}
-		t.Logf("macvlan on eth0: exitCode=%d heard=%v", resp.ExitCode, *resp.Heard)
 	})
 
 	t.Run("without listen heard is null and a failing command is 200", func(t *testing.T) {
@@ -234,14 +279,14 @@ func TestProbeIntegration(t *testing.T) {
 		waitFor(t, func() bool { return leftProbes(t) == "" })
 	})
 
-	t.Run("node outside the lab or stopped is 404", func(t *testing.T) {
+	t.Run("node outside the lab or stopped is 409", func(t *testing.T) {
 		dockerOut(t, "run", "-d", "--name", "zz-probe-stranger", "--label", "containerlab=zz-other", "--entrypoint", "sleep", image, "60")
 		defer dockerOut(t, "rm", "-f", "zz-probe-stranger")
 		dockerOut(t, "create", "--name", "zz-probe-stopped", "--label", "containerlab="+probeLab, "--label", "clab-owner=zz-owner", "--entrypoint", "sleep", image, "60")
 		defer dockerOut(t, "rm", "-f", "zz-probe-stopped")
 		for _, node := range []string{"zz-probe-stranger", "zz-probe-stopped", "zz-probe-nothing"} {
 			for _, req := range []models.ProbeRequest{{Node: node, Command: "true"}, ping("2122232425262728", "10.99.51.3", node)} {
-				if status, _, body := callProbe(r, req); status != http.StatusNotFound {
+				if status, _, body := callProbe(r, req); status != http.StatusConflict {
 					t.Fatalf("%s: status %d: %s", node, status, body)
 				}
 			}
