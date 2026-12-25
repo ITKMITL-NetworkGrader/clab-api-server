@@ -36,15 +36,60 @@ var (
 	ErrProbeTimeout     = errors.New("probe command did not finish in time")
 )
 
-// probeListener reads raw frames on every port but eth0 (management) and lo, both directions, and
-// searches the whole frame, so VLAN tags and tunnels do not matter.
-const probeListener = `import socket,sys
+// probeListener answers one question: did the target itself answer? That is an echo reply with the
+// code leaving a lab port (eth1 and up) without that reply (same id and seq) having come in before: a
+// device that only forwards the ping sees it come in first. Frames it cannot read do not count.
+// eth0 and anything on top of it is management. A macvlan there is accepted: the lab host drops
+// device-to-device traffic on the management bridge (NTG-789).
+const probeListener = `import re,socket,sys
 code=bytes.fromhex(sys.argv[1])
+lab_port=re.compile("eth[1-9][0-9]*")
+
+# Both return the id and seq of an echo reply that carries the code, else None.
+def payload(kind,p):
+    kind=int.from_bytes(kind,"big")
+    if kind in (0x8100,0x88a8):
+        return payload(p[2:4],p[4:])
+    if kind==0x6558:
+        return payload(p[12:14],p[14:])
+    if kind==0x0800 and not int.from_bytes(p[6:8],"big")&0x1fff:
+        return ip(p[9],p[(p[0]&15)*4:],1,0)
+    if kind==0x86dd:
+        proto,p=p[6],p[40:]
+        while proto in (0,43,44,60):
+            if proto==44 and int.from_bytes(p[2:4],"big")>>3:
+                return None
+            proto,p=p[0],p[8 if proto==44 else (p[1]+1)*8:]
+        return ip(proto,p,58,129)
+
+def ip(proto,p,icmp,reply):
+    if proto==4:
+        return payload(b"\x08\x00",p)
+    if proto==41:
+        return payload(b"\x86\xdd",p)
+    if proto==47:
+        flags=int.from_bytes(p[:2],"big")
+        if not flags&0x4007:
+            return payload(p[2:4],p[4+4*bin(flags&0xb000).count("1"):])
+    if proto==icmp and p[0]==reply and code in p[8:]:
+        return p[4:8]
+
 s=socket.socket(socket.AF_PACKET,socket.SOCK_RAW,socket.htons(3))
 print("READY",flush=True)
+came_in=set()
 while True:
     frame,addr=s.recvfrom(65535)
-    if addr[0] not in ("eth0","lo") and code in frame:
+    if not lab_port.fullmatch(addr[0]) or code not in frame:
+        continue
+    try:
+        reply=payload(frame[12:14],frame[14:])
+    except Exception:
+        continue
+    if reply is None:
+        continue
+    if addr[2]!=socket.PACKET_OUTGOING:
+        came_in.add(reply)
+    elif reply not in came_in:
         break
 print("HEARD",flush=True)
 `
@@ -94,7 +139,7 @@ func (s *Service) Probe(ctx context.Context, opts ProbeOptions) (*ProbeResult, e
 		defer listener.close()
 	}
 
-	id, remove, err := startProbeContainer(ctx, cli, image, nodeID, []string{"sh", "-c", opts.Command})
+	id, remove, err := startProbeContainer(ctx, cli, image, nodeID, []string{"sh", "-c", opts.Command}, map[string]string{"/tmp": "size=16m"})
 	if err != nil {
 		return nil, err
 	}
@@ -172,7 +217,7 @@ func probeNodeID(ctx context.Context, cli *dockerclient.Client, labName, node st
 
 // startProbeContainer starts a locked-down container in the network of another one. The returned
 // func removes it and works after the request is gone.
-func startProbeContainer(ctx context.Context, cli *dockerclient.Client, image, netOf string, entrypoint []string) (string, func(), error) {
+func startProbeContainer(ctx context.Context, cli *dockerclient.Client, image, netOf string, entrypoint []string, tmpfs map[string]string) (string, func(), error) {
 	// Not cancellable: a create that is cut off can still leave a container we never learn the id of.
 	setupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), probeSetupTimeout)
 	defer cancel()
@@ -185,6 +230,7 @@ func startProbeContainer(ctx context.Context, cli *dockerclient.Client, image, n
 			CapDrop:        []string{"ALL"},
 			CapAdd:         []string{"NET_RAW"},
 			ReadonlyRootfs: true,
+			Tmpfs:          tmpfs,
 			SecurityOpt:    []string{"no-new-privileges"},
 			Resources:      container.Resources{Memory: 128 << 20, MemorySwap: 128 << 20, PidsLimit: &pids},
 			LogConfig:      container.LogConfig{Type: "json-file", Config: map[string]string{"max-size": "2m", "max-file": "1"}},
@@ -221,7 +267,7 @@ type probeListenerRun struct {
 
 // startProbeListener returns once the listener has its socket open.
 func startProbeListener(ctx context.Context, cli *dockerclient.Client, image, netOf, codeHex string) (*probeListenerRun, error) {
-	id, remove, err := startProbeContainer(ctx, cli, image, netOf, []string{"python3", "-I", "-c", probeListener, codeHex})
+	id, remove, err := startProbeContainer(ctx, cli, image, netOf, []string{"python3", "-I", "-c", probeListener, codeHex}, nil)
 	if err != nil {
 		return nil, err
 	}
