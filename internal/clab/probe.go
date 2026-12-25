@@ -105,9 +105,9 @@ print("HEARD",flush=True)
 // probeWatcher lists what the node itself did until it gets SIGTERM, one line each:
 //
 //	opened <isn> <ip> <port>    it opened a TCP connection to ip:port, and the answer came back
-//	accepted <isn> <ip> <port>  it answered a TCP connection from ip:port
-//	expired <length>            it answered a UDP packet of this length with "time exceeded"
-//	unreachable <length>        it answered a UDP packet of this length with "port unreachable"
+//	accepted <isn> <ip> <port>  it answered a TCP connection from its ip:port
+//	expired <length> <ip>       it answered a UDP packet of this length with "time exceeded", from its ip
+//	unreachable <length> <ip>   the same with "port unreachable"
 //
 // Address translation changes addresses and ports on the way, but neither the first sequence number of
 // the side that opens a connection (isn) nor the length of a UDP packet. Those two join what two nodes saw.
@@ -160,11 +160,11 @@ while not stop or time.monotonic()<stop:
     elif kind=="syn":
         syns.add(found[1:])
         continue
+    host=socket.inet_ntop(socket.AF_INET if len(host)==4 else socket.AF_INET6,host)
     if kind in ("opened","accepted"):
-        host=socket.inet_ntop(socket.AF_INET if len(host)==4 else socket.AF_INET6,host)
         line="%s %08x %s %d"%(kind,number,host,int.from_bytes(port,"big"))
     else:
-        line="%s %d"%(kind,number)
+        line="%s %d %s"%(kind,number,host)
     if line not in said:
         if len(said)==1000:
             sys.exit(1)

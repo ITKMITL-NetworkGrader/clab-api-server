@@ -977,7 +977,7 @@ definitions:
           type: array
         description: |-
           What each watched node itself did, in the order seen: "opened|accepted <isn> <ip> <port>" for a TCP
-          connection, "expired|unreachable <length>" for the answer to a UDP packet. Left out without watch.
+          connection, "expired|unreachable <length> <ip>" for the answer to a UDP packet. Left out without watch.
         type: object
       exitCode:
         type: integer

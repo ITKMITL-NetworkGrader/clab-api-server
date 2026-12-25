@@ -303,7 +303,7 @@ func TestProbeIntegration(t *testing.T) {
 	})
 
 	t.Run("traceroute names the node on the way and the target", func(t *testing.T) {
-		for _, c := range [][2]string{{"10.99.8.8 333", "313"}, {"fd00:98::1 333", "293"}} {
+		for _, c := range [][4]string{{"10.99.8.8 333", "313", "10.99.51.4", "10.99.8.8"}, {"fd00:98::1 333", "293", "fd00:99::4", "fd00:98::1"}} {
 			// The answers of the target pass midNode too.
 			back := "ip route add 10.99.51.2/32 via 10.99.51.4"
 			if strings.Contains(c[0], ":") {
@@ -312,7 +312,7 @@ func TestProbeIntegration(t *testing.T) {
 			onNode(t, tgtNode, back)
 			answers := watch(t, "traceroute -n -q 3 -w 2 -m 5 "+c[0], tgtNode, midNode)
 			onNode(t, tgtNode, strings.Replace(back, " add ", " del ", 1))
-			if !slices.Equal(answers[midNode], []string{"expired " + c[1]}) || !slices.Equal(answers[tgtNode], []string{"unreachable " + c[1]}) {
+			if !slices.Equal(answers[midNode], []string{"expired " + c[1] + " " + c[2]}) || !slices.Equal(answers[tgtNode], []string{"unreachable " + c[1] + " " + c[3]}) {
 				t.Fatalf("answers %v", answers)
 			}
 		}

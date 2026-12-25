@@ -200,7 +200,7 @@ type ProbeResponse struct {
 	ExitCode int    `json:"exitCode"`
 	Heard    *bool  `json:"heard"` // null without listen
 	// What each watched node itself did, in the order seen: "opened|accepted <isn> <ip> <port>" for a TCP
-	// connection, "expired|unreachable <length>" for the answer to a UDP packet. Left out without watch.
+	// connection, "expired|unreachable <length> <ip>" for the answer to a UDP packet. Left out without watch.
 	Answers map[string][]string `json:"answers,omitempty"`
 }
 
