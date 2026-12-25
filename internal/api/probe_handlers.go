@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -17,7 +18,7 @@ import (
 var probeCodeRegex = regexp.MustCompile(`^[0-9a-fA-F]{16}$`)
 
 // @Summary Probe from the network of a lab node
-// @Description Runs a command in a clean container (server setting PROBE_IMAGE) that shares the network of a lab node, and optionally reports whether another node of the lab itself answered the ping that carries a code (an echo reply leaving eth1 or up that did not come in first). Takes no lab lifecycle lock.
+// @Description Runs a command in a clean container (server setting PROBE_IMAGE) that shares the network of a lab node, and optionally reports whether another node of the lab itself answered the ping that carries a code (an echo reply leaving eth1 or up that did not come in first), and which TCP connections and traceroute packets the nodes in watch opened and answered themselves. Without a command it only listens, until the code is heard or the time is over. Takes no lab lifecycle lock.
 // @Tags Labs
 // @Security BearerAuth
 // @Accept json
@@ -49,8 +50,12 @@ func ProbeHandler(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, models.ErrorResponse{Error: "Invalid characters in node name."})
 		return
 	}
-	if strings.TrimSpace(req.Command) == "" {
-		c.JSON(http.StatusBadRequest, models.ErrorResponse{Error: "Command cannot be empty."})
+	if strings.TrimSpace(req.Command) == "" && (req.Command != "" || req.Listen == nil || len(req.Watch) > 0) {
+		c.JSON(http.StatusBadRequest, models.ErrorResponse{Error: "Command cannot be empty, except to only listen."})
+		return
+	}
+	if len(req.Watch) > 3 || slices.ContainsFunc(req.Watch, func(node string) bool { return !isValidContainerName(node) }) {
+		c.JSON(http.StatusBadRequest, models.ErrorResponse{Error: "watch must be at most 3 node names."})
 		return
 	}
 	if req.TimeoutSeconds == 0 {
@@ -65,6 +70,7 @@ func ProbeHandler(c *gin.Context) {
 		Node:    req.Node,
 		Command: req.Command,
 		Timeout: time.Duration(req.TimeoutSeconds) * time.Second,
+		Watch:   req.Watch,
 	}
 	if req.Listen != nil {
 		if !probeCodeRegex.MatchString(req.Listen.CodeHex) {
@@ -104,5 +110,6 @@ func ProbeHandler(c *gin.Context) {
 		Stderr:   result.Stderr,
 		ExitCode: result.ExitCode,
 		Heard:    result.Heard,
+		Answers:  result.Answers,
 	})
 }

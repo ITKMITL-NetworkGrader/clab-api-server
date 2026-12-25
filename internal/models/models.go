@@ -181,9 +181,10 @@ type ExecRequest struct {
 // ProbeRequest runs a command in a clean container that shares the network of a lab node.
 type ProbeRequest struct {
 	Node           string       `json:"node" binding:"required" example:"clab-mylab-pc1"`
-	Command        string       `json:"command" binding:"required" example:"ping -c 5 -p 0123456789abcdef 10.0.0.42"`
-	TimeoutSeconds int          `json:"timeoutSeconds" example:"30"` // 1 to 120, default 60
+	Command        string       `json:"command" example:"ping -c 5 -p 0123456789abcdef 10.0.0.42"` // empty: only listen
+	TimeoutSeconds int          `json:"timeoutSeconds" example:"30"`                               // 1 to 120, default 60
 	Listen         *ProbeListen `json:"listen,omitempty"`
+	Watch          []string     `json:"watch,omitempty" example:"clab-mylab-pc1,clab-mylab-r2"` // at most 3 nodes
 }
 
 // ProbeListen names the node that should receive the code.
@@ -198,6 +199,9 @@ type ProbeResponse struct {
 	Stderr   string `json:"stderr"`
 	ExitCode int    `json:"exitCode"`
 	Heard    *bool  `json:"heard"` // null without listen
+	// What each watched node itself did, in the order seen: "opened|accepted <isn> <ip> <port>" for a TCP
+	// connection, "expired|unreachable <length>" for the answer to a UDP packet. Left out without watch.
+	Answers map[string][]string `json:"answers,omitempty"`
 }
 
 // ClabExecInternalResult matches the structure within the array in clab's JSON output.

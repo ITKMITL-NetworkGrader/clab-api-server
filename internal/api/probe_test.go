@@ -41,6 +41,10 @@ func TestProbeHandlerRejectsBadInput(t *testing.T) {
 		"no listener":   `{"node":"a","command":"true","listen":{"codeHex":"0123456789abcdef"}}`,
 		"node path":     `{"node":"../x","command":"true"}`,
 		"listener path": `{"node":"a","command":"true","listen":{"node":"b/json","codeHex":"0123456789abcdef"}}`,
+		"no command":    `{"node":"a"}`,
+		"only watch":    `{"node":"a","listen":{"node":"b","codeHex":"0123456789abcdef"},"watch":["a"]}`,
+		"watch path":    `{"node":"a","command":"true","watch":["../x"]}`,
+		"watch many":    `{"node":"a","command":"true","watch":["a","b","c","d"]}`,
 	} {
 		w := httptest.NewRecorder()
 		r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/labs/zz/probe", strings.NewReader(body)))
@@ -228,6 +232,121 @@ func TestProbeIntegration(t *testing.T) {
 		want(t, ping("6a6b6c6d6e6f7071", "fd00:98::1", midNode), true, false)
 	})
 
+	// watch: what each node itself did. isn joins the side that opened a connection with the side that answered.
+	watch := func(t *testing.T, command string, nodes ...string) map[string][]string {
+		t.Helper()
+		start := time.Now()
+		status, resp, body := callProbe(r, models.ProbeRequest{Node: srcNode, Command: command, TimeoutSeconds: 30, Watch: nodes})
+		if status != http.StatusOK || resp.Heard != nil || len(resp.Answers) != len(nodes) {
+			t.Fatalf("status %d: %s", status, body)
+		}
+		t.Logf("exitCode=%d %v in %v", resp.ExitCode, resp.Answers, time.Since(start).Round(time.Millisecond))
+		if left := leftProbes(t); left != "" {
+			t.Fatalf("probe containers left: %s", left)
+		}
+		return resp.Answers
+	}
+	// tcp gives the isn of the only connection that the source opened to addr ("ip port").
+	tcp := func(t *testing.T, answers map[string][]string, addr string) string {
+		t.Helper()
+		if len(answers[srcNode]) != 1 {
+			t.Fatalf("the source opened %v", answers[srcNode])
+		}
+		isn, got, _ := strings.Cut(strings.TrimPrefix(answers[srcNode][0], "opened "), " ")
+		if got != addr {
+			t.Fatalf("opened %q, want %q", got, addr)
+		}
+		return "accepted " + isn + " " + addr
+	}
+	for _, node := range []string{tgtNode, midNode} {
+		dockerOut(t, "exec", "-d", "-u", "root", node, "python3", "-m", "http.server", "80", "--bind", "::")
+	}
+
+	t.Run("TCP to the target itself", func(t *testing.T) {
+		waitFor(t, func() bool {
+			return exec.Command("docker", "exec", srcNode, "curl", "-sI", "-m", "2", "http://10.99.51.3/").Run() == nil
+		})
+		for _, addr := range []string{"10.99.51.3", "fd00:99::3"} {
+			host := addr
+			if strings.Contains(addr, ":") {
+				host = "[" + addr + "]"
+			}
+			answers := watch(t, "curl -sI -m 5 http://"+host+"/", srcNode, tgtNode)
+			if want := tcp(t, answers, addr+" 80"); !slices.Equal(answers[tgtNode], []string{want}) {
+				t.Fatalf("target: %v, want %q", answers[tgtNode], want)
+			}
+		}
+	})
+
+	t.Run("TCP to the address on another node", func(t *testing.T) {
+		answers := watch(t, "curl -sI -m 5 http://10.99.9.9/", srcNode, tgtNode, midNode)
+		if want := tcp(t, answers, "10.99.9.9 80"); len(answers[tgtNode]) != 0 || !slices.Equal(answers[midNode], []string{want}) {
+			t.Fatalf("answers %v", answers)
+		}
+	})
+
+	t.Run("TCP through a node that only forwards", func(t *testing.T) {
+		onNode(t, tgtNode, "ip route add 10.99.51.2/32 via 10.99.51.4")
+		defer onNode(t, tgtNode, "ip route del 10.99.51.2/32")
+		answers := watch(t, "curl -sI -m 5 http://10.99.8.8/", srcNode, tgtNode, midNode)
+		if want := tcp(t, answers, "10.99.8.8 80"); len(answers[midNode]) != 0 || !slices.Equal(answers[tgtNode], []string{want}) {
+			t.Fatalf("answers %v", answers)
+		}
+	})
+
+	t.Run("a closed port or the management network is no connection", func(t *testing.T) {
+		for _, url := range []string{"http://10.99.51.3:81/", "http://10.99.52." + lastOctet(t, tgtNode) + "/"} {
+			if answers := watch(t, "curl -sI -m 5 "+url, srcNode, tgtNode); len(answers[srcNode])+len(answers[tgtNode]) != 0 {
+				t.Fatalf("answers %v", answers)
+			}
+		}
+	})
+
+	t.Run("traceroute names the node on the way and the target", func(t *testing.T) {
+		for _, c := range [][2]string{{"10.99.8.8 333", "313"}, {"fd00:98::1 333", "293"}} {
+			// The answers of the target pass midNode too.
+			back := "ip route add 10.99.51.2/32 via 10.99.51.4"
+			if strings.Contains(c[0], ":") {
+				back = "true"
+			}
+			onNode(t, tgtNode, back)
+			answers := watch(t, "traceroute -n -q 3 -w 2 -m 5 "+c[0], tgtNode, midNode)
+			onNode(t, tgtNode, strings.Replace(back, " add ", " del ", 1))
+			if !slices.Equal(answers[midNode], []string{"expired " + c[1]}) || !slices.Equal(answers[tgtNode], []string{"unreachable " + c[1]}) {
+				t.Fatalf("answers %v", answers)
+			}
+		}
+	})
+
+	t.Run("watch refuses a node outside the lab", func(t *testing.T) {
+		status, _, body := callProbe(r, models.ProbeRequest{Node: srcNode, Command: "true", Watch: []string{srcNode, "zz-probe-nothing"}})
+		if status != http.StatusConflict || leftProbes(t) != "" {
+			t.Fatalf("status %d, left %q: %s", status, leftProbes(t), body)
+		}
+	})
+
+	t.Run("only listening ends with the code or with the time", func(t *testing.T) {
+		only := func(code string, seconds int) (bool, time.Duration) {
+			start := time.Now()
+			status, resp, body := callProbe(r, models.ProbeRequest{Node: tgtNode, TimeoutSeconds: seconds, Listen: &models.ProbeListen{Node: tgtNode, CodeHex: code}})
+			if status != http.StatusOK || resp.Heard == nil {
+				t.Fatalf("status %d: %s", status, body)
+			}
+			return *resp.Heard, time.Since(start)
+		}
+		cmd := exec.Command("docker", "exec", srcNode, "/usr/bin/ping", "-i", "0.3", "-c", "40", "-p", "7e197e197e197e19", "10.99.51.3")
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
+		if heard, took := only("7e197e197e197e19", 10); !heard || took > 5*time.Second {
+			t.Fatalf("heard %v after %v", heard, took)
+		}
+		if heard, took := only("8e198e198e198e19", 2); heard || took < 2*time.Second {
+			t.Fatalf("heard %v after %v", heard, took)
+		}
+	})
+
 	t.Run("command has a small /tmp", func(t *testing.T) {
 		status, resp, body := callProbe(r, models.ProbeRequest{Node: srcNode, Command: "echo ok > /tmp/x && cat /tmp/x && df -k --output=size /tmp | tail -1"})
 		if status != 200 || resp.ExitCode != 0 || strings.Join(strings.Fields(resp.Stdout), " ") != "ok 16384" {
@@ -237,7 +356,7 @@ func TestProbeIntegration(t *testing.T) {
 
 	t.Run("without listen heard is null and a failing command is 200", func(t *testing.T) {
 		status, resp, body := callProbe(r, models.ProbeRequest{Node: srcNode, Command: "echo out; echo err >&2; exit 7"})
-		if status != 200 || resp.ExitCode != 7 || resp.Stdout != "out\n" || resp.Stderr != "err\n" || !strings.Contains(body, `"heard":null`) {
+		if status != 200 || resp.ExitCode != 7 || resp.Stdout != "out\n" || resp.Stderr != "err\n" || !strings.Contains(body, `"heard":null`) || strings.Contains(body, "answers") {
 			t.Fatalf("status %d: %s", status, body)
 		}
 		t.Log(body)

@@ -36,16 +36,17 @@ var (
 	ErrProbeTimeout     = errors.New("probe command did not finish in time")
 )
 
-// probeListener answers one question: did the target itself answer? That is an echo reply with the
-// code leaving a lab port (eth1 and up) without that reply (same id and seq) having come in before: a
-// device that only forwards the ping sees it come in first. Frames it cannot read do not count.
-// eth0 and anything on top of it is management. A macvlan there is accepted: the lab host drops
-// device-to-device traffic on the management bridge (NTG-789).
-const probeListener = `import re,socket,sys
-code=bytes.fromhex(sys.argv[1])
+// The listeners read raw frames on the lab ports (eth1 and up) of a node, behind VLAN tags, GRE and
+// IP-in-IP. Frames they cannot read do not count. eth0 and anything on top of it is management. A macvlan
+// there is accepted: the lab host drops device-to-device traffic on the management bridge (NTG-789).
+//
+// Both answer the same question: did this node itself answer? An answer left a lab port and had not come
+// in before with the same source address. A device that only forwards sees it come in first. A device that
+// translates addresses (port forwarding) sends it from its own address, so it counts as its answer.
+const probeFrames = `import re,signal,socket,sys,time
 lab_port=re.compile("eth[1-9][0-9]*")
 
-# Both return the id and seq of an echo reply that carries the code, else None.
+# Both unwrap down to the last IP header and give what is behind it to leaf(src,dst,proto,data).
 def payload(kind,p):
     kind=int.from_bytes(kind,"big")
     if kind in (0x8100,0x88a8):
@@ -53,16 +54,16 @@ def payload(kind,p):
     if kind==0x6558:
         return payload(p[12:14],p[14:])
     if kind==0x0800 and not int.from_bytes(p[6:8],"big")&0x1fff:
-        return ip(p[9],p[(p[0]&15)*4:],1,0)
+        return ip(p[12:16],p[16:20],p[9],p[(p[0]&15)*4:])
     if kind==0x86dd:
-        proto,p=p[6],p[40:]
+        src,dst,proto,p=p[8:24],p[24:40],p[6],p[40:]
         while proto in (0,43,44,60):
             if proto==44 and int.from_bytes(p[2:4],"big")>>3:
                 return None
             proto,p=p[0],p[8 if proto==44 else (p[1]+1)*8:]
-        return ip(proto,p,58,129)
+        return ip(src,dst,proto,p)
 
-def ip(proto,p,icmp,reply):
+def ip(src,dst,proto,p):
     if proto==4:
         return payload(b"\x08\x00",p)
     if proto==41:
@@ -71,12 +72,19 @@ def ip(proto,p,icmp,reply):
         flags=int.from_bytes(p[:2],"big")
         if not flags&0x4007:
             return payload(p[2:4],p[4+4*bin(flags&0xb000).count("1"):])
-    if proto==icmp and p[0]==reply and code in p[8:]:
-        return p[4:8]
+    return leaf(src,dst,proto,p)
 
 s=socket.socket(socket.AF_PACKET,socket.SOCK_RAW,socket.htons(3))
-print("READY",flush=True)
 came_in=set()
+`
+
+// probeListener waits for one echo reply that carries the code.
+const probeListener = probeFrames + `code=bytes.fromhex(sys.argv[1])
+def leaf(src,dst,proto,p):
+    if (proto,p[0]) in ((1,0),(58,129)) and code in p[8:]:
+        return src+p[4:8]
+
+print("READY",flush=True)
 while True:
     frame,addr=s.recvfrom(65535)
     if not lab_port.fullmatch(addr[0]) or code not in frame:
@@ -94,20 +102,93 @@ while True:
 print("HEARD",flush=True)
 `
 
+// probeWatcher lists what the node itself did until it gets SIGTERM, one line each:
+//
+//	opened <isn> <ip> <port>    it opened a TCP connection to ip:port, and the answer came back
+//	accepted <isn> <ip> <port>  it answered a TCP connection from ip:port
+//	expired <length>            it answered a UDP packet of this length with "time exceeded"
+//	unreachable <length>        it answered a UDP packet of this length with "port unreachable"
+//
+// Address translation changes addresses and ports on the way, but neither the first sequence number of
+// the side that opens a connection (isn) nor the length of a UDP packet. Those two join what two nodes saw.
+// END says that every frame up to the SIGTERM was read.
+const probeWatcher = probeFrames + `ICMP={(1,11,0):"expired",(1,3,3):"unreachable",(58,3,0):"expired",(58,1,4):"unreachable"}
+def leaf(src,dst,proto,p):
+    if proto==6 and p[13]&2:
+        if p[13]&16:
+            return "accepted",src,p[:2],(int.from_bytes(p[8:12],"big")-1)%2**32
+        return "syn",dst,p[2:4],int.from_bytes(p[4:8],"big")
+    kind=proto in (1,58) and ICMP.get((proto,p[0],p[1]))
+    if kind:
+        sent=p[8:]
+        proto,udp=(sent[9],sent[(sent[0]&15)*4:]) if proto==1 else (sent[6],sent[40:])
+        if proto==17:
+            return kind,src,udp[2:4],int.from_bytes(udp[4:6],"big")
+
+stop=0
+def end(*_):
+    global stop
+    stop=time.monotonic()+1
+signal.signal(signal.SIGTERM,end)
+s.settimeout(0.1)
+syns,said=set(),set()
+print("READY",flush=True)
+while not stop or time.monotonic()<stop:
+    try:
+        frame,addr=s.recvfrom(65535)
+    except TimeoutError:
+        if stop:
+            break
+        continue
+    if not lab_port.fullmatch(addr[0]):
+        continue
+    try:
+        found=payload(frame[12:14],frame[14:])
+    except Exception:
+        continue
+    if not found:
+        continue
+    kind,host,port,number=found
+    left=addr[2]==socket.PACKET_OUTGOING
+    if not left:
+        came_in.add(found)
+        if kind!="accepted" or found[1:] not in syns:
+            continue
+        kind="opened"
+    elif found in came_in:
+        continue
+    elif kind=="syn":
+        syns.add(found[1:])
+        continue
+    if kind in ("opened","accepted"):
+        host=socket.inet_ntop(socket.AF_INET if len(host)==4 else socket.AF_INET6,host)
+        line="%s %08x %s %d"%(kind,number,host,int.from_bytes(port,"big"))
+    else:
+        line="%s %d"%(kind,number)
+    if line not in said:
+        if len(said)==1000:
+            sys.exit(1)
+        said.add(line)
+        print(line,flush=True)
+print("END",flush=True)
+`
+
 type ProbeOptions struct {
 	LabName    string
 	Node       string
-	Command    string
+	Command    string // empty: only listen, until the code is heard or Timeout is over
 	Timeout    time.Duration
 	ListenNode string // empty: no listener
 	CodeHex    string
+	Watch      []string // nodes whose own answers are listed
 }
 
 type ProbeResult struct {
 	Stdout   string
 	Stderr   string
 	ExitCode int
-	Heard    *bool // nil without a listener
+	Heard    *bool               // nil without a listener
+	Answers  map[string][]string // by node, see probeWatcher; nil without Watch
 }
 
 func (s *Service) Probe(ctx context.Context, opts ProbeOptions) (*ProbeResult, error) {
@@ -132,11 +213,32 @@ func (s *Service) Probe(ctx context.Context, opts ProbeOptions) (*ProbeResult, e
 		if err != nil {
 			return nil, err
 		}
-		listener, err = startProbeListener(ctx, cli, image, targetID, opts.CodeHex)
+		listener, err = startProbeListener(ctx, cli, image, targetID, probeListener, opts.CodeHex)
 		if err != nil {
 			return nil, err
 		}
 		defer listener.close()
+	}
+	if opts.Command == "" {
+		heard, err := listener.heard(ctx, opts.Timeout)
+		if err != nil {
+			return nil, err
+		}
+		return &ProbeResult{Heard: &heard}, nil
+	}
+
+	watchers := make(map[string]*probeListenerRun, len(opts.Watch))
+	for _, node := range opts.Watch {
+		watchedID, err := probeNodeID(ctx, cli, opts.LabName, node)
+		if err != nil {
+			return nil, err
+		}
+		watcher, err := startProbeListener(ctx, cli, image, watchedID, probeWatcher)
+		if err != nil {
+			return nil, err
+		}
+		defer watcher.close()
+		watchers[node] = watcher
 	}
 
 	id, remove, err := startProbeContainer(ctx, cli, image, nodeID, []string{"sh", "-c", opts.Command}, map[string]string{"/tmp": "size=16m"})
@@ -171,11 +273,21 @@ func (s *Service) Probe(ctx context.Context, opts ProbeOptions) (*ProbeResult, e
 	result.Stdout, result.Stderr = stdout.String(), stderr.String()
 
 	if listener != nil {
-		heard, err := listener.heard(ctx)
+		heard, err := listener.heard(ctx, probeAfterListen)
 		if err != nil {
 			return nil, err
 		}
 		result.Heard = &heard
+	}
+	for node, watcher := range watchers {
+		answers, err := watcher.answers(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if result.Answers == nil {
+			result.Answers = make(map[string][]string, len(watchers))
+		}
+		result.Answers[node] = answers
 	}
 	return result, nil
 }
@@ -266,8 +378,8 @@ type probeListenerRun struct {
 }
 
 // startProbeListener returns once the listener has its socket open.
-func startProbeListener(ctx context.Context, cli *dockerclient.Client, image, netOf, codeHex string) (*probeListenerRun, error) {
-	id, remove, err := startProbeContainer(ctx, cli, image, netOf, []string{"python3", "-I", "-c", probeListener, codeHex}, nil)
+func startProbeListener(ctx context.Context, cli *dockerclient.Client, image, netOf, script string, args ...string) (*probeListenerRun, error) {
+	id, remove, err := startProbeContainer(ctx, cli, image, netOf, append([]string{"python3", "-I", "-c", script}, args...), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -289,7 +401,11 @@ func startProbeListener(ctx context.Context, cli *dockerclient.Client, image, ne
 	go func() {
 		defer close(l.lines)
 		for scanner := bufio.NewScanner(pr); scanner.Scan(); {
-			l.lines <- scanner.Text()
+			select {
+			case l.lines <- scanner.Text():
+			case <-followCtx.Done():
+				return
+			}
 		}
 	}()
 
@@ -308,15 +424,38 @@ func startProbeListener(ctx context.Context, cli *dockerclient.Client, image, ne
 	return nil, err
 }
 
-// heard never answers false for a listener that broke: false accuses the student.
-func (l *probeListenerRun) heard(ctx context.Context) (bool, error) {
+// answers stops a watcher and returns its lines. Like heard, it never gives a short list for a watcher that broke.
+func (l *probeListenerRun) answers(ctx context.Context) ([]string, error) {
+	if err := l.cli.ContainerKill(ctx, l.id, "TERM"); err != nil {
+		return nil, fmt.Errorf("watcher was not running: %w", err)
+	}
+	lines := []string{}
+	timeout := time.After(probeSetupTimeout)
+	for {
+		select {
+		case line, open := <-l.lines:
+			if !open {
+				return nil, errors.New("watcher stopped before its end")
+			}
+			if line == "END" {
+				return lines, nil
+			}
+			lines = append(lines, line)
+		case <-timeout:
+			return nil, errors.New("watcher output did not end")
+		}
+	}
+}
+
+// heard waits at most `wait` for the code. It never answers false for a listener that broke: false accuses the student.
+func (l *probeListenerRun) heard(ctx context.Context, wait time.Duration) (bool, error) {
 	select {
 	case line := <-l.lines:
 		if line == "HEARD" {
 			return true, nil
 		}
 		return false, errors.New("listener stopped without an answer")
-	case <-time.After(probeAfterListen):
+	case <-time.After(wait):
 	case <-ctx.Done():
 		return false, ctx.Err()
 	}

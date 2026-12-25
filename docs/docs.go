@@ -3208,7 +3208,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "Runs a command in a clean container (server setting PROBE_IMAGE) that shares the network of a lab node, and optionally reports whether another node of the lab itself answered the ping that carries a code (an echo reply leaving eth1 or up that did not come in first). Takes no lab lifecycle lock.",
+                "description": "Runs a command in a clean container (server setting PROBE_IMAGE) that shares the network of a lab node, and optionally reports whether another node of the lab itself answered the ping that carries a code (an echo reply leaving eth1 or up that did not come in first), and which TCP connections and traceroute packets the nodes in watch opened and answered themselves. Without a command it only listens, until the code is heard or the time is over. Takes no lab lifecycle lock.",
                 "consumes": [
                     "application/json"
                 ],
@@ -4062,11 +4062,6 @@ const docTemplate = `{
                 }
             },
             "head": {
-                "security": [
-                    {
-                        "BearerAuth": []
-                    }
-                ],
                 "description": "Checks whether a file exists inside the specified lab directory.",
                 "tags": [
                     "Labs"
@@ -4104,7 +4099,12 @@ const docTemplate = `{
                     "500": {
                         "description": "Internal server error"
                     }
-                }
+                },
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ]
             }
         },
         "/api/v1/labs/{labName}/topology/file/rename": {
@@ -7658,11 +7658,11 @@ const docTemplate = `{
         "models.ProbeRequest": {
             "type": "object",
             "required": [
-                "command",
                 "node"
             ],
             "properties": {
                 "command": {
+                    "description": "empty: only listen",
                     "type": "string",
                     "example": "ping -c 5 -p 0123456789abcdef 10.0.0.42"
                 },
@@ -7677,12 +7677,33 @@ const docTemplate = `{
                     "description": "1 to 120, default 60",
                     "type": "integer",
                     "example": 30
+                },
+                "watch": {
+                    "description": "at most 3 nodes",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    },
+                    "example": [
+                        "clab-mylab-pc1",
+                        "clab-mylab-r2"
+                    ]
                 }
             }
         },
         "models.ProbeResponse": {
             "type": "object",
             "properties": {
+                "answers": {
+                    "description": "What each watched node itself did, in the order seen: \"opened|accepted \u003cisn\u003e \u003cip\u003e \u003cport\u003e\" for a TCP\nconnection, \"expired|unreachable \u003clength\u003e\" for the answer to a UDP packet. Left out without watch.",
+                    "type": "object",
+                    "additionalProperties": {
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        }
+                    }
+                },
                 "exitCode": {
                     "type": "integer"
                 },
