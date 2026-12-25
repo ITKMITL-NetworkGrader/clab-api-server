@@ -178,6 +178,28 @@ type ExecRequest struct {
 	Command string `json:"command" binding:"required" example:"ip addr show eth1"`
 }
 
+// ProbeRequest runs a command in a clean container that shares the network of a lab node.
+type ProbeRequest struct {
+	Node           string       `json:"node" binding:"required" example:"clab-mylab-pc1"`
+	Command        string       `json:"command" binding:"required" example:"ping -c 5 -p 0123456789abcdef 10.0.0.42"`
+	TimeoutSeconds int          `json:"timeoutSeconds" example:"30"` // 1 to 120, default 60
+	Listen         *ProbeListen `json:"listen,omitempty"`
+}
+
+// ProbeListen names the node that should receive the code.
+type ProbeListen struct {
+	Node    string `json:"node" example:"clab-mylab-r2"`
+	CodeHex string `json:"codeHex" example:"0123456789abcdef"` // 16 hex characters
+}
+
+// ProbeResponse is the result of a probe.
+type ProbeResponse struct {
+	Stdout   string `json:"stdout"`
+	Stderr   string `json:"stderr"`
+	ExitCode int    `json:"exitCode"`
+	Heard    *bool  `json:"heard"` // null without listen
+}
+
 // ClabExecInternalResult matches the structure within the array in clab's JSON output.
 // It contains details about a single command execution attempt on a node.
 type ClabExecInternalResult struct {

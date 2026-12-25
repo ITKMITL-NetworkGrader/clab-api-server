@@ -112,6 +112,12 @@ func main() {
 	api.SetClabService(clabService)
 	log.Infof("Containerlab service initialized with runtime: %s", config.AppConfig.ClabRuntime)
 
+	cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), 30*time.Second)
+	if err := clabService.RemoveProbeContainers(cleanupCtx); err != nil {
+		log.Warnf("Could not remove left-over probe containers: %v", err)
+	}
+	cancelCleanup()
+
 	// --- Initialize SSH Manager ---
 	log.Info("Initializing SSH Session Manager...")
 	api.InitSSHManager()

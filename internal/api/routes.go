@@ -129,6 +129,7 @@ func SetupRoutes(router *gin.Engine) {
 
 				// Execute command in lab
 				labSpecific.POST("/exec", ExecCommandHandler) // POST /api/v1/labs/{labName}/exec
+				labSpecific.POST("/probe", ProbeHandler)      // POST /api/v1/labs/{labName}/probe
 
 				// Read/write topology source documents for this lab.
 				// For deployed labs these target the running topology source path first.

@@ -39,6 +39,7 @@ type Config struct {
 	SSHMaxPort                   int           `mapstructure:"SSH_MAX_PORT"`    // Maximum port for SSH proxy allocation
 	TerminalMaxSessionsPerUser   int           `mapstructure:"TERMINAL_MAX_SESSIONS_PER_USER"`
 	TerminalSessionTTL           time.Duration `mapstructure:"TERMINAL_SESSION_TTL"`
+	ProbeImage                   string        `mapstructure:"PROBE_IMAGE"` // Image of /labs/{labName}/probe containers; empty turns it off
 }
 
 var AppConfig Config
@@ -76,6 +77,8 @@ func LoadConfig(envFilePath string) error {
 	viper.SetDefault("SSH_MAX_PORT", 2322)  // Default max port for SSH proxy (allows 100 sessions)
 	viper.SetDefault("TERMINAL_MAX_SESSIONS_PER_USER", 128)
 	viper.SetDefault("TERMINAL_SESSION_TTL", "1h") // NTG-251: a session ends this long after it opens, in use or not
+
+	viper.SetDefault("PROBE_IMAGE", "")
 
 	err := viper.ReadInConfig()
 
