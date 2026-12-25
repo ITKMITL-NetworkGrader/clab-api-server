@@ -17,7 +17,7 @@ import (
 var probeCodeRegex = regexp.MustCompile(`^[0-9a-fA-F]{16}$`)
 
 // @Summary Probe from the network of a lab node
-// @Description Runs a command in a clean container (server setting PROBE_IMAGE) that shares the network of a lab node, and optionally reports whether another node of the lab received a code on a port other than eth0. Takes no lab lifecycle lock.
+// @Description Runs a command in a clean container (server setting PROBE_IMAGE) that shares the network of a lab node, and optionally reports whether another node of the lab itself answered the ping that carries a code (an echo reply leaving eth1 or up that did not come in first). Takes no lab lifecycle lock.
 // @Tags Labs
 // @Security BearerAuth
 // @Accept json
@@ -27,7 +27,8 @@ var probeCodeRegex = regexp.MustCompile(`^[0-9a-fA-F]{16}$`)
 // @Success 200 {object} models.ProbeResponse "Command result, also when it exits non-zero"
 // @Failure 400 {object} models.ErrorResponse "Invalid input"
 // @Failure 401 {object} models.ErrorResponse "Unauthorized"
-// @Failure 404 {object} models.ErrorResponse "Lab or running node not found"
+// @Failure 404 {object} models.ErrorResponse "Lab not found"
+// @Failure 409 {object} models.ErrorResponse "Node is not a running container of the lab"
 // @Failure 500 {object} models.ErrorResponse "Internal server error"
 // @Failure 501 {object} models.ErrorResponse "PROBE_IMAGE is not set or missing"
 // @Failure 504 {object} models.ErrorResponse "Command did not finish in timeoutSeconds"
@@ -90,7 +91,7 @@ func ProbeHandler(c *gin.Context) {
 		case errors.Is(err, clab.ErrProbeUnavailable):
 			status = http.StatusNotImplemented
 		case errors.Is(err, clab.ErrProbeNode):
-			status = http.StatusNotFound
+			status = http.StatusConflict
 		case errors.Is(err, clab.ErrProbeTimeout):
 			status = http.StatusGatewayTimeout
 		}

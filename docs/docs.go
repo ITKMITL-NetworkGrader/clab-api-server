@@ -3208,7 +3208,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "Runs a command in a clean container (server setting PROBE_IMAGE) that shares the network of a lab node, and optionally reports whether another node of the lab received a code on a port other than eth0. Takes no lab lifecycle lock.",
+                "description": "Runs a command in a clean container (server setting PROBE_IMAGE) that shares the network of a lab node, and optionally reports whether another node of the lab itself answered the ping that carries a code (an echo reply leaving eth1 or up that did not come in first). Takes no lab lifecycle lock.",
                 "consumes": [
                     "application/json"
                 ],
@@ -3257,7 +3257,13 @@ const docTemplate = `{
                         }
                     },
                     "404": {
-                        "description": "Lab or running node not found",
+                        "description": "Lab not found",
+                        "schema": {
+                            "$ref": "#/definitions/models.ErrorResponse"
+                        }
+                    },
+                    "409": {
+                        "description": "Node is not a running container of the lab",
                         "schema": {
                             "$ref": "#/definitions/models.ErrorResponse"
                         }
