@@ -3201,6 +3201,88 @@ const docTemplate = `{
                 }
             }
         },
+        "/api/v1/labs/{labName}/probe": {
+            "post": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Runs a command in a clean container (server setting PROBE_IMAGE) that shares the network of a lab node, and optionally reports whether another node of the lab received a code on a port other than eth0. Takes no lab lifecycle lock.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "Labs"
+                ],
+                "summary": "Probe from the network of a lab node",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Name of the lab",
+                        "name": "labName",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "description": "Probe to run",
+                        "name": "probe_request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/models.ProbeRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Command result, also when it exits non-zero",
+                        "schema": {
+                            "$ref": "#/definitions/models.ProbeResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Invalid input",
+                        "schema": {
+                            "$ref": "#/definitions/models.ErrorResponse"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/models.ErrorResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "Lab or running node not found",
+                        "schema": {
+                            "$ref": "#/definitions/models.ErrorResponse"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal server error",
+                        "schema": {
+                            "$ref": "#/definitions/models.ErrorResponse"
+                        }
+                    },
+                    "501": {
+                        "description": "PROBE_IMAGE is not set or missing",
+                        "schema": {
+                            "$ref": "#/definitions/models.ErrorResponse"
+                        }
+                    },
+                    "504": {
+                        "description": "Command did not finish in timeoutSeconds",
+                        "schema": {
+                            "$ref": "#/definitions/models.ErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
         "/api/v1/labs/{labName}/restart": {
             "post": {
                 "security": [
@@ -7549,6 +7631,63 @@ const docTemplate = `{
                     "type": "string"
                 },
                 "newPassword": {
+                    "type": "string"
+                }
+            }
+        },
+        "models.ProbeListen": {
+            "type": "object",
+            "properties": {
+                "codeHex": {
+                    "description": "16 hex characters",
+                    "type": "string",
+                    "example": "0123456789abcdef"
+                },
+                "node": {
+                    "type": "string",
+                    "example": "clab-mylab-r2"
+                }
+            }
+        },
+        "models.ProbeRequest": {
+            "type": "object",
+            "required": [
+                "command",
+                "node"
+            ],
+            "properties": {
+                "command": {
+                    "type": "string",
+                    "example": "ping -c 5 -p 0123456789abcdef 10.0.0.42"
+                },
+                "listen": {
+                    "$ref": "#/definitions/models.ProbeListen"
+                },
+                "node": {
+                    "type": "string",
+                    "example": "clab-mylab-pc1"
+                },
+                "timeoutSeconds": {
+                    "description": "1 to 120, default 60",
+                    "type": "integer",
+                    "example": 30
+                }
+            }
+        },
+        "models.ProbeResponse": {
+            "type": "object",
+            "properties": {
+                "exitCode": {
+                    "type": "integer"
+                },
+                "heard": {
+                    "description": "null without listen",
+                    "type": "boolean"
+                },
+                "stderr": {
+                    "type": "string"
+                },
+                "stdout": {
                     "type": "string"
                 }
             }

@@ -260,6 +260,10 @@ https://<server_ip>:<API_PORT>/swagger/index.html  # Swagger UI
 https://<server_ip>:<API_PORT>/redoc               # ReDoc UI
 ```
 
+## Probe (NetGrader)
+
+`POST /api/v1/labs/{labName}/exec` runs a command inside lab nodes, with whatever programs the node has. `POST /api/v1/labs/{labName}/probe` (same login and ownership check) runs it with `sh -c` in a throwaway container of the image `PROBE_IMAGE` that shares the network of one running node: `{"node", "command", "timeoutSeconds" (1-120, default 60), "listen": {"node", "codeHex" (16 hex characters)}}`. With `listen`, a second container watches every port of that node except `eth0` and `lo`, and `heard` says whether a frame carried the code. The containers have only `NET_RAW`, a read-only root and small memory and pids limits, and are removed after the call (left-overs at server start). `PROBE_IMAGE` is empty by default; it must hold `sh`, `python3` and the tools to run, and is never pulled. Answers: 200 also for a non-zero exit, 404 for a node that is not a running container of the lab, 501 without the image, 504 on timeout.
+
 ## API Usage Example
 
 ```bash

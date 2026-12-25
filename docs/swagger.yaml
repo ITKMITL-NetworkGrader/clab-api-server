@@ -932,6 +932,46 @@ definitions:
     required:
     - newPassword
     type: object
+  models.ProbeListen:
+    properties:
+      codeHex:
+        description: 16 hex characters
+        example: 0123456789abcdef
+        type: string
+      node:
+        example: clab-mylab-r2
+        type: string
+    type: object
+  models.ProbeRequest:
+    properties:
+      command:
+        example: ping -c 5 -p 0123456789abcdef 10.0.0.42
+        type: string
+      listen:
+        $ref: '#/definitions/models.ProbeListen'
+      node:
+        example: clab-mylab-pc1
+        type: string
+      timeoutSeconds:
+        description: 1 to 120, default 60
+        example: 30
+        type: integer
+    required:
+    - command
+    - node
+    type: object
+  models.ProbeResponse:
+    properties:
+      exitCode:
+        type: integer
+      heard:
+        description: null without listen
+        type: boolean
+      stderr:
+        type: string
+      stdout:
+        type: string
+    type: object
   models.RuntimeImageActionResponse:
     properties:
       image:
@@ -3142,6 +3182,62 @@ paths:
       summary: Start or stop selected lab nodes
       tags:
       - Labs - Nodes
+  /api/v1/labs/{labName}/probe:
+    post:
+      consumes:
+      - application/json
+      description: Runs a command in a clean container (server setting PROBE_IMAGE)
+        that shares the network of a lab node, and optionally reports whether another
+        node of the lab received a code on a port other than eth0. Takes no lab lifecycle
+        lock.
+      parameters:
+      - description: Name of the lab
+        in: path
+        name: labName
+        required: true
+        type: string
+      - description: Probe to run
+        in: body
+        name: probe_request
+        required: true
+        schema:
+          $ref: '#/definitions/models.ProbeRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: Command result, also when it exits non-zero
+          schema:
+            $ref: '#/definitions/models.ProbeResponse'
+        "400":
+          description: Invalid input
+          schema:
+            $ref: '#/definitions/models.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/models.ErrorResponse'
+        "404":
+          description: Lab or running node not found
+          schema:
+            $ref: '#/definitions/models.ErrorResponse'
+        "500":
+          description: Internal server error
+          schema:
+            $ref: '#/definitions/models.ErrorResponse'
+        "501":
+          description: PROBE_IMAGE is not set or missing
+          schema:
+            $ref: '#/definitions/models.ErrorResponse'
+        "504":
+          description: Command did not finish in timeoutSeconds
+          schema:
+            $ref: '#/definitions/models.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Probe from the network of a lab node
+      tags:
+      - Labs
   /api/v1/labs/{labName}/restart:
     post:
       description: |-
