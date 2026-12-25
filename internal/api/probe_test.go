@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -300,6 +301,90 @@ func TestProbeIntegration(t *testing.T) {
 				t.Fatalf("answers %v", answers)
 			}
 		}
+	})
+
+	t.Run("TCP over a VLAN", func(t *testing.T) {
+		answers := watch(t, "curl -sI -m 5 http://10.99.60.3/", srcNode, tgtNode)
+		if want := tcp(t, answers, "10.99.60.3 80"); !slices.Equal(answers[tgtNode], []string{want}) {
+			t.Fatalf("answers %v", answers)
+		}
+	})
+
+	// The check's own connection must be in both lists, whatever else the nodes do.
+	joined := func(t *testing.T, command string) (map[string][]string, bool) {
+		t.Helper()
+		status, resp, body := callProbe(r, models.ProbeRequest{Node: srcNode, Command: command, TimeoutSeconds: 30, Watch: []string{srcNode, tgtNode}})
+		if status != http.StatusOK {
+			t.Fatalf("status %d: %s", status, body)
+		}
+		answers := resp.Answers
+		for _, line := range answers[srcNode] {
+			if isn, found := strings.CutPrefix(line, "opened "); found && strings.HasSuffix(isn, " 10.99.51.3 80") && slices.Contains(answers[tgtNode], "accepted "+isn) {
+				return answers, true
+			}
+		}
+		return answers, false
+	}
+
+	t.Run("beside a file transfer", func(t *testing.T) {
+		dockerOut(t, "exec", "-d", tgtNode, "python3", "-c", "import socket\ns=socket.create_server(('',5001))\nwhile 1:\n c,_=s.accept()\n try:\n  while 1:c.sendall(bytes(1000000))\n except OSError:pass")
+		dockerOut(t, "exec", "-d", srcNode, "timeout", "8", "sh", "-c", "sleep 1; exec python3 -c \"import socket\nc=socket.create_connection(('10.99.51.3',5001))\nwhile c.recv(1000000):pass\"")
+		time.Sleep(1500 * time.Millisecond)
+		before := dockerOut(t, "exec", srcNode, "cat", "/sys/class/net/eth1/statistics/rx_bytes")
+		for range 6 {
+			if answers, ok := joined(t, "curl -sI -m 5 http://10.99.51.3/"); !ok || len(answers[srcNode]) > 2 {
+				t.Fatalf("answers %v", answers)
+			}
+		}
+		t.Logf("bytes received by the source: %s, then %s", before, dockerOut(t, "exec", srcNode, "cat", "/sys/class/net/eth1/statistics/rx_bytes"))
+	})
+
+	t.Run("beside 1500 other connections", func(t *testing.T) {
+		dockerOut(t, "exec", "-d", tgtNode, "python3", "-c", "import socket,time\ns=socket.create_server(('',5002),backlog=4096)\ntime.sleep(60)")
+		time.Sleep(500 * time.Millisecond)
+		many := "import socket\nfor i in range(1500):socket.create_connection(('10.99.51.3',5002)).close()"
+		if answers, ok := joined(t, "python3 -c \""+many+"\"; curl -sI -m 5 http://10.99.51.3/"); !ok || len(answers[tgtNode]) < 1500 {
+			t.Fatalf("%d and %d lines", len(answers[srcNode]), len(answers[tgtNode]))
+		}
+	})
+
+	// A listener that stands still while frames come in must say so: its silence proves nothing.
+	t.Run("lost frames are told", func(t *testing.T) {
+		stall := func() {
+			waitFor(t, func() bool { return len(strings.Fields(leftProbes(t))) >= 1 })
+			time.Sleep(700 * time.Millisecond)
+			ids := strings.Fields(leftProbes(t))
+			dockerOut(t, append([]string{"pause"}, ids...)...)
+			onNode(t, srcNode, "/usr/bin/ping -q -c 3000 -i 0.0002 -w 5 10.99.51.3 >/dev/null || true")
+			dockerOut(t, append([]string{"unpause"}, ids...)...)
+		}
+		go stall()
+		status, resp, body := callProbe(r, models.ProbeRequest{Node: srcNode, Command: "sleep 4", TimeoutSeconds: 30, Watch: []string{tgtNode}})
+		if status != http.StatusOK || !slices.ContainsFunc(resp.Answers[tgtNode], func(line string) bool { return strings.HasPrefix(line, "lost ") }) {
+			t.Fatalf("status %d: %s", status, body)
+		}
+		go stall()
+		status, _, body = callProbe(r, models.ProbeRequest{Node: tgtNode, TimeoutSeconds: 4, Listen: &models.ProbeListen{Node: tgtNode, CodeHex: "8e198e198e198e19"}})
+		if status != http.StatusInternalServerError || !strings.Contains(body, "missed frames") {
+			t.Fatalf("status %d: %s", status, body)
+		}
+	})
+
+	t.Run("a call that ends early leaves nothing running", func(t *testing.T) {
+		before := runtime.NumGoroutine()
+		for i := range 4 {
+			// Lines that nobody has read yet when the call ends.
+			dockerOut(t, "exec", "-d", srcNode, "sh", "-c", "sleep 1; for i in $(seq 30); do curl -s -o /dev/null -m 1 http://10.99.51.3/; done")
+			ctx, cancel := context.WithTimeout(context.Background(), []time.Duration{time.Minute, 2500 * time.Millisecond}[i%2])
+			body, _ := json.Marshal(models.ProbeRequest{Node: srcNode, Command: "sleep 30", TimeoutSeconds: 3, Watch: []string{srcNode, tgtNode}})
+			w := httptest.NewRecorder()
+			r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/labs/"+probeLab+"/probe", bytes.NewReader(body)).WithContext(ctx))
+			cancel()
+			if w.Code < 500 || leftProbes(t) != "" {
+				t.Fatalf("status %d, left %q", w.Code, leftProbes(t))
+			}
+		}
+		waitFor(t, func() bool { return runtime.NumGoroutine() <= before })
 	})
 
 	t.Run("traceroute names the node on the way and the target", func(t *testing.T) {

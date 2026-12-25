@@ -7691,7 +7691,7 @@
             "type": "object",
             "properties": {
                 "answers": {
-                    "description": "What each watched node itself did, in the order seen: \"opened|accepted \u003cisn\u003e \u003cip\u003e \u003cport\u003e\" for a TCP\nconnection, \"expired|unreachable \u003clength\u003e \u003cip\u003e\" for the answer to a UDP packet. Left out without watch.",
+                    "description": "What each watched node itself did, in the order seen: \"opened|accepted \u003cisn\u003e \u003cip\u003e \u003cport\u003e\" for a TCP\nconnection, \"expired|unreachable \u003clength\u003e \u003cip\u003e\" for the answer to a UDP packet, \"lost \u003cn\u003e\" when frames\nwere missed. Left out without watch.",
                     "type": "object",
                     "additionalProperties": {
                         "type": "array",

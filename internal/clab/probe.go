@@ -43,7 +43,11 @@ var (
 // Both answer the same question: did this node itself answer? An answer left a lab port and had not come
 // in before with the same source address. A device that only forwards sees it come in first. A device that
 // translates addresses (port forwarding) sends it from its own address, so it counts as its answer.
-const probeFrames = `import re,signal,socket,sys,time
+//
+// SIGTERM ends them: they read what is still queued, then print "lost <n>" when frames were dropped, and
+// END. A file transfer in the lab must not fill the queue, so the kernel leaves out UDP and every TCP
+// segment without SYN, unless they are in a tunnel.
+const probeFrames = `import ctypes,re,signal,socket,struct,sys,time
 lab_port=re.compile("eth[1-9][0-9]*")
 
 # Both unwrap down to the last IP header and give what is behind it to leaf(src,dst,proto,data).
@@ -74,7 +78,57 @@ def ip(src,dst,proto,p):
             return payload(p[2:4],p[4+4*bin(flags&0xb000).count("1"):])
     return leaf(src,dst,proto,p)
 
+# Classic BPF: code, jump if true, jump if false, value. x is 4 behind a VLAN tag, else 0.
+KEEP,DROP=(0x06,0,0,65535),(0x06,0,0,0)
+FILTER=[
+    (0x01,0,0,0),(0x28,0,0,12),(0x15,0,1,0x8100),(0x01,0,0,4),           # x
+    (0x48,0,0,12),(0x15,0,12,0x0800),                                    # IPv4? else the IPv6 test
+    (0x50,0,0,23),(0x15,9,0,17),(0x15,0,7,6),                            # UDP: drop, not TCP: keep
+    (0x50,0,0,14),(0x54,0,0,15),(0x64,0,0,2),(0x0c,0,0,0),(0x07,0,0,0),  # x += length of the IPv4 header
+    (0x50,0,0,27),(0x45,0,1,2),KEEP,DROP,                                # SYN
+    (0x15,0,5,0x86dd),                                                   # IPv6? else keep
+    (0x50,0,0,20),(0x15,4,0,17),(0x15,0,2,6),
+    (0x50,0,0,67),(0x45,0,1,2),KEEP,DROP]
+
 s=socket.socket(socket.AF_PACKET,socket.SOCK_RAW,socket.htons(3))
+program=ctypes.create_string_buffer(b"".join(struct.pack("HBBI",*op) for op in FILTER))
+s.setsockopt(socket.SOL_SOCKET,26,struct.pack("HL",len(FILTER),ctypes.addressof(program)))
+s.settimeout(0.1)
+stop=0
+def end(*_):
+    global stop
+    stop=time.monotonic()+1
+signal.signal(signal.SIGTERM,end)
+
+def lost():
+    return int.from_bytes(s.getsockopt(263,6,8)[4:],sys.byteorder)     # PACKET_STATISTICS, counts from the last call
+
+# What payload finds in the frames of the lab ports, and whether the frame left.
+def frames():
+    lost()
+    print("READY",flush=True)
+    while not stop or time.monotonic()<stop:
+        try:
+            frame,addr=s.recvfrom(65535)
+        except TimeoutError:
+            if stop:
+                return
+            continue
+        if not lab_port.fullmatch(addr[0]):
+            continue
+        try:
+            found=payload(frame[12:14],frame[14:])
+        except Exception:
+            continue
+        if found:
+            yield addr[2]==socket.PACKET_OUTGOING,found
+
+def finish(more=0):
+    more+=lost()
+    if more:
+        print("lost",more)
+    print("END",flush=True)
+
 came_in=set()
 `
 
@@ -84,34 +138,26 @@ def leaf(src,dst,proto,p):
     if (proto,p[0]) in ((1,0),(58,129)) and code in p[8:]:
         return src+p[4:8]
 
-print("READY",flush=True)
-while True:
-    frame,addr=s.recvfrom(65535)
-    if not lab_port.fullmatch(addr[0]) or code not in frame:
-        continue
-    try:
-        reply=payload(frame[12:14],frame[14:])
-    except Exception:
-        continue
-    if reply is None:
-        continue
-    if addr[2]!=socket.PACKET_OUTGOING:
+for left,reply in frames():
+    if not left:
         came_in.add(reply)
     elif reply not in came_in:
-        break
-print("HEARD",flush=True)
+        print("HEARD",flush=True)
+        sys.exit()
+finish()
 `
 
-// probeWatcher lists what the node itself did until it gets SIGTERM, one line each:
+// probeWatcher lists what the node itself did, one line each:
 //
 //	opened <isn> <ip> <port>    it opened a TCP connection to ip:port, and the answer came back
 //	accepted <isn> <ip> <port>  it answered a TCP connection from its ip:port
 //	expired <length> <ip>       it answered a UDP packet of this length with "time exceeded", from its ip
 //	unreachable <length> <ip>   the same with "port unreachable"
+//	lost <n>                    the list may be short: n frames were dropped or did not fit in it
 //
 // Address translation changes addresses and ports on the way, but neither the first sequence number of
 // the side that opens a connection (isn) nor the length of a UDP packet. Those two join what two nodes saw.
-// END says that every frame up to the SIGTERM was read.
+// 10000 lines fit in the log of the container (2 MB), which must not turn over.
 const probeWatcher = probeFrames + `ICMP={(1,11,0):"expired",(1,3,3):"unreachable",(58,3,0):"expired",(58,1,4):"unreachable"}
 def leaf(src,dst,proto,p):
     if proto==6 and p[13]&2:
@@ -125,31 +171,9 @@ def leaf(src,dst,proto,p):
         if proto==17:
             return kind,src,udp[2:4],int.from_bytes(udp[4:6],"big")
 
-stop=0
-def end(*_):
-    global stop
-    stop=time.monotonic()+1
-signal.signal(signal.SIGTERM,end)
-s.settimeout(0.1)
-syns,said=set(),set()
-print("READY",flush=True)
-while not stop or time.monotonic()<stop:
-    try:
-        frame,addr=s.recvfrom(65535)
-    except TimeoutError:
-        if stop:
-            break
-        continue
-    if not lab_port.fullmatch(addr[0]):
-        continue
-    try:
-        found=payload(frame[12:14],frame[14:])
-    except Exception:
-        continue
-    if not found:
-        continue
+syns,said,more=set(),set(),0
+for left,found in frames():
     kind,host,port,number=found
-    left=addr[2]==socket.PACKET_OUTGOING
     if not left:
         came_in.add(found)
         if kind!="accepted" or found[1:] not in syns:
@@ -165,12 +189,14 @@ while not stop or time.monotonic()<stop:
         line="%s %08x %s %d"%(kind,number,host,int.from_bytes(port,"big"))
     else:
         line="%s %d %s"%(kind,number,host)
-    if line not in said:
-        if len(said)==1000:
-            sys.exit(1)
-        said.add(line)
-        print(line,flush=True)
-print("END",flush=True)
+    if line in said:
+        continue
+    if len(said)==10000:
+        more+=1
+        continue
+    said.add(line)
+    print(line,flush=True)
+finish(more)
 `
 
 type ProbeOptions struct {
@@ -280,7 +306,7 @@ func (s *Service) Probe(ctx context.Context, opts ProbeOptions) (*ProbeResult, e
 		result.Heard = &heard
 	}
 	for node, watcher := range watchers {
-		answers, err := watcher.answers(ctx)
+		answers, err := watcher.end(ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -400,6 +426,7 @@ func startProbeListener(ctx context.Context, cli *dockerclient.Client, image, ne
 	}()
 	go func() {
 		defer close(l.lines)
+		defer pr.Close() // else StdCopy waits for a reader for ever
 		for scanner := bufio.NewScanner(pr); scanner.Scan(); {
 			select {
 			case l.lines <- scanner.Text():
@@ -424,30 +451,33 @@ func startProbeListener(ctx context.Context, cli *dockerclient.Client, image, ne
 	return nil, err
 }
 
-// answers stops a watcher and returns its lines. Like heard, it never gives a short list for a watcher that broke.
-func (l *probeListenerRun) answers(ctx context.Context) ([]string, error) {
-	if err := l.cli.ContainerKill(ctx, l.id, "TERM"); err != nil {
-		return nil, fmt.Errorf("watcher was not running: %w", err)
+// end stops a listener and returns what it still had to say. END is the last line of one that read every
+// frame, so a listener that broke is an error and never a short list.
+func (l *probeListenerRun) end(ctx context.Context) ([]string, error) {
+	if err := l.cli.ContainerKill(ctx, l.id, "TERM"); err != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
 	lines := []string{}
 	timeout := time.After(probeSetupTimeout)
 	for {
 		select {
 		case line, open := <-l.lines:
-			if !open {
-				return nil, errors.New("watcher stopped before its end")
-			}
-			if line == "END" {
+			switch {
+			case !open:
+				return nil, errors.New("listener stopped before its end")
+			case line == "END":
 				return lines, nil
+			case line == "HEARD":
+				return []string{line}, nil
 			}
 			lines = append(lines, line)
 		case <-timeout:
-			return nil, errors.New("watcher output did not end")
+			return nil, errors.New("listener output did not end")
 		}
 	}
 }
 
-// heard waits at most `wait` for the code. It never answers false for a listener that broke: false accuses the student.
+// heard waits at most `wait` for the code. It answers false only when every frame was read: false accuses the student.
 func (l *probeListenerRun) heard(ctx context.Context, wait time.Duration) (bool, error) {
 	select {
 	case line := <-l.lines:
@@ -459,26 +489,17 @@ func (l *probeListenerRun) heard(ctx context.Context, wait time.Duration) (bool,
 	case <-ctx.Done():
 		return false, ctx.Err()
 	}
-
-	// Kill, then read the rest: a HEARD printed in the last moment is not lost.
-	killErr := l.cli.ContainerKill(ctx, l.id, "KILL")
-	timeout := time.After(probeSetupTimeout)
-	for {
-		select {
-		case line, open := <-l.lines:
-			if line == "HEARD" {
-				return true, nil
-			}
-			if !open {
-				if killErr != nil {
-					return false, fmt.Errorf("listener was not running: %w", killErr)
-				}
-				return false, nil
-			}
-		case <-timeout:
-			return false, errors.New("listener output did not end")
-		}
+	lines, err := l.end(ctx)
+	if err != nil {
+		return false, err
 	}
+	if len(lines) == 0 {
+		return false, nil
+	}
+	if lines[0] == "HEARD" {
+		return true, nil
+	}
+	return false, fmt.Errorf("listener missed frames: %s", lines[0])
 }
 
 // cappedBuffer keeps the start of a command's output and drops the rest.
