@@ -39,6 +39,8 @@ func TestProbeHandlerRejectsBadInput(t *testing.T) {
 		"code short":    `{"node":"a","command":"true","listen":{"node":"b","codeHex":"0123"}}`,
 		"code not hex":  `{"node":"a","command":"true","listen":{"node":"b","codeHex":"0123456789abcdeg"}}`,
 		"no listener":   `{"node":"a","command":"true","listen":{"codeHex":"0123456789abcdef"}}`,
+		"node path":     `{"node":"../x","command":"true"}`,
+		"listener path": `{"node":"a","command":"true","listen":{"node":"b/json","codeHex":"0123456789abcdef"}}`,
 	} {
 		w := httptest.NewRecorder()
 		r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/labs/zz/probe", strings.NewReader(body)))
@@ -106,13 +108,9 @@ func setupProbeLab(t *testing.T) string {
 }
 
 func callProbe(r *gin.Engine, req models.ProbeRequest) (int, models.ProbeResponse, string) {
-	return callProbeIn(r, probeLab, req)
-}
-
-func callProbeIn(r *gin.Engine, lab string, req models.ProbeRequest) (int, models.ProbeResponse, string) {
 	body, _ := json.Marshal(req)
 	w := httptest.NewRecorder()
-	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/labs/"+lab+"/probe", bytes.NewReader(body)))
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/labs/"+probeLab+"/probe", bytes.NewReader(body)))
 	var resp models.ProbeResponse
 	_ = json.Unmarshal(w.Body.Bytes(), &resp)
 	return w.Code, resp, w.Body.String()

@@ -44,6 +44,10 @@ func ProbeHandler(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, models.ErrorResponse{Error: "Invalid request body: " + err.Error()})
 		return
 	}
+	if !isValidContainerName(req.Node) || (req.Listen != nil && !isValidContainerName(req.Listen.Node)) {
+		c.JSON(http.StatusBadRequest, models.ErrorResponse{Error: "Invalid characters in node name."})
+		return
+	}
 	if strings.TrimSpace(req.Command) == "" {
 		c.JSON(http.StatusBadRequest, models.ErrorResponse{Error: "Command cannot be empty."})
 		return
@@ -62,8 +66,8 @@ func ProbeHandler(c *gin.Context) {
 		Timeout: time.Duration(req.TimeoutSeconds) * time.Second,
 	}
 	if req.Listen != nil {
-		if req.Listen.Node == "" || !probeCodeRegex.MatchString(req.Listen.CodeHex) {
-			c.JSON(http.StatusBadRequest, models.ErrorResponse{Error: "listen needs a node and a codeHex of 16 hex characters."})
+		if !probeCodeRegex.MatchString(req.Listen.CodeHex) {
+			c.JSON(http.StatusBadRequest, models.ErrorResponse{Error: "listen.codeHex must be 16 hex characters."})
 			return
 		}
 		opts.ListenNode, opts.CodeHex = req.Listen.Node, req.Listen.CodeHex
