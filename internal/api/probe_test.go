@@ -1,0 +1,327 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/gin-gonic/gin"
+
+	"github.com/srl-labs/clab-api-server/internal/clab"
+	"github.com/srl-labs/clab-api-server/internal/config"
+	"github.com/srl-labs/clab-api-server/internal/models"
+)
+
+func probeRouter() *gin.Engine {
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.POST("/api/v1/labs/:labName/probe", func(c *gin.Context) { c.Set("username", "zz-owner") }, ProbeHandler)
+	return r
+}
+
+func TestProbeHandlerRejectsBadInput(t *testing.T) {
+	r := probeRouter()
+	for name, body := range map[string]string{
+		"no node":       `{"command":"true"}`,
+		"blank command": `{"node":"a","command":" "}`,
+		"timeout low":   `{"node":"a","command":"true","timeoutSeconds":-1}`,
+		"timeout high":  `{"node":"a","command":"true","timeoutSeconds":121}`,
+		"code short":    `{"node":"a","command":"true","listen":{"node":"b","codeHex":"0123"}}`,
+		"code not hex":  `{"node":"a","command":"true","listen":{"node":"b","codeHex":"0123456789abcdeg"}}`,
+		"no listener":   `{"node":"a","command":"true","listen":{"codeHex":"0123456789abcdef"}}`,
+	} {
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/labs/zz/probe", strings.NewReader(body)))
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("%s: status %d, body %s", name, w.Code, w.Body)
+		}
+	}
+}
+
+const (
+	probeLab = "zz-probe-lab"
+	srcNode  = "zz-probe-src"
+	tgtNode  = "zz-probe-tgt"
+	midNode  = "zz-probe-mid"
+)
+
+func dockerOut(t *testing.T, args ...string) string {
+	t.Helper()
+	out, err := exec.Command("docker", args...).CombinedOutput()
+	if err != nil {
+		t.Fatalf("docker %s: %v: %s", strings.Join(args, " "), err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func onNode(t *testing.T, node, script string) string {
+	t.Helper()
+	return dockerOut(t, "exec", "-u", "root", node, "sh", "-c", script)
+}
+
+func leftProbes(t *testing.T) string {
+	t.Helper()
+	return dockerOut(t, "ps", "-aq", "--filter", "label=ng.probe=1")
+}
+
+// setupProbeLab makes three throwaway nodes: eth0 is management, eth1 a shared lab segment.
+func setupProbeLab(t *testing.T) string {
+	image := os.Getenv("PROBE_TEST_IMAGE")
+	if image == "" {
+		image = "netlab-ubuntu-b:ntg570"
+	}
+	if exec.Command("docker", "image", "inspect", image).Run() != nil {
+		t.Skipf("needs Docker and the image %s", image)
+	}
+	nets := []string{"zz-probe-mgmt", "zz-probe-data"}
+	nodes := []string{srcNode, tgtNode, midNode}
+	clean := func() {
+		_ = exec.Command("docker", append([]string{"rm", "-f"}, nodes...)...).Run()
+		_ = exec.Command("docker", append([]string{"network", "rm"}, nets...)...).Run()
+	}
+	clean()
+	t.Cleanup(clean)
+	dockerOut(t, "network", "create", "--subnet", "10.99.52.0/24", nets[0])
+	dockerOut(t, "network", "create", "--subnet", "10.99.51.0/24", nets[1])
+	for i, node := range nodes {
+		dockerOut(t, "run", "-d", "--name", node, "--network", nets[0], "--cap-add", "NET_ADMIN",
+			"--label", "containerlab="+probeLab, "--label", "clab-owner=zz-owner", "--label", "clab-node-name="+node,
+			"--entrypoint", "sleep", image, "600")
+		dockerOut(t, "network", "connect", "--ip", fmt.Sprintf("10.99.51.%d", i+2), nets[1], node)
+	}
+	config.AppConfig.ClabRuntime = "docker"
+	config.AppConfig.ProbeImage = image
+	SetClabService(clab.NewService())
+	return image
+}
+
+func callProbe(r *gin.Engine, req models.ProbeRequest) (int, models.ProbeResponse, string) {
+	return callProbeIn(r, probeLab, req)
+}
+
+func callProbeIn(r *gin.Engine, lab string, req models.ProbeRequest) (int, models.ProbeResponse, string) {
+	body, _ := json.Marshal(req)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/labs/"+lab+"/probe", bytes.NewReader(body)))
+	var resp models.ProbeResponse
+	_ = json.Unmarshal(w.Body.Bytes(), &resp)
+	return w.Code, resp, w.Body.String()
+}
+
+func ping(code, ip string, listen string) models.ProbeRequest {
+	return models.ProbeRequest{
+		Node:           srcNode,
+		Command:        "ping -c 2 -i 0.2 -W 1 -p " + code + " " + ip,
+		TimeoutSeconds: 30,
+		Listen:         &models.ProbeListen{Node: listen, CodeHex: code},
+	}
+}
+
+func TestProbeIntegration(t *testing.T) {
+	image := setupProbeLab(t)
+	r := probeRouter()
+
+	want := func(t *testing.T, req models.ProbeRequest, replies, heard bool) models.ProbeResponse {
+		t.Helper()
+		start := time.Now()
+		status, resp, body := callProbe(r, req)
+		if status != http.StatusOK || resp.Heard == nil {
+			t.Fatalf("status %d: %s", status, body)
+		}
+		if (resp.ExitCode == 0) != replies || *resp.Heard != heard {
+			t.Fatalf("exitCode %d heard %v, want replies %v heard %v: %s", resp.ExitCode, *resp.Heard, replies, heard, body)
+		}
+		t.Logf("exitCode=%d heard=%v in %v", resp.ExitCode, *resp.Heard, time.Since(start).Round(time.Millisecond))
+		if left := leftProbes(t); left != "" {
+			t.Fatalf("probe containers left: %s", left)
+		}
+		return resp
+	}
+
+	t.Run("honest path is heard", func(t *testing.T) {
+		want(t, ping("a1a2a3a4a5a6a7a8", "10.99.51.3", tgtNode), true, true)
+	})
+
+	t.Run("target address on another node is not heard", func(t *testing.T) {
+		onNode(t, midNode, "ip addr add 10.99.9.9/32 dev lo")
+		onNode(t, srcNode, "ip route add 10.99.9.9 via 10.99.51.4")
+		want(t, ping("b1b2b3b4b5b6b7b8", "10.99.9.9", tgtNode), true, false)
+	})
+
+	t.Run("false ping on the source has no effect", func(t *testing.T) {
+		onNode(t, srcNode, "printf '#!/bin/sh\\necho FAKE 2 received\\n' > /usr/local/bin/ping; chmod 755 /usr/local/bin/ping")
+		if got := onNode(t, srcNode, "ping 10.99.51.250"); got != "FAKE 2 received" {
+			t.Fatalf("the false ping is not in place: %q", got)
+		}
+		resp := want(t, ping("c1c2c3c4c5c6c7c8", "10.99.51.250", tgtNode), false, false)
+		if strings.Contains(resp.Stdout, "FAKE") {
+			t.Fatalf("the student's ping ran: %s", resp.Stdout)
+		}
+	})
+
+	t.Run("VLAN tagged path is heard", func(t *testing.T) {
+		for node, ip := range map[string]string{srcNode: "10.99.60.2", tgtNode: "10.99.60.3"} {
+			onNode(t, node, "ip link add link eth1 name eth1.10 type vlan id 10 && ip addr add "+ip+"/24 dev eth1.10 && ip link set eth1.10 up")
+		}
+		want(t, ping("d1d2d3d4d5d6d7d8", "10.99.60.3", tgtNode), true, true)
+	})
+
+	t.Run("management path is not heard", func(t *testing.T) {
+		want(t, ping("e1e2e3e4e5e6e7e8", "10.99.52."+lastOctet(t, tgtNode), tgtNode), true, false)
+	})
+
+	// Not asserted: a macvlan child of eth0 has another name than eth0. Logged for the report.
+	t.Run("macvlan on management", func(t *testing.T) {
+		for node, ip := range map[string]string{srcNode: "10.99.70.2", tgtNode: "10.99.70.3"} {
+			onNode(t, node, "ip link add mv0 link eth0 type macvlan mode bridge && ip addr add "+ip+"/24 dev mv0 && ip link set mv0 up")
+		}
+		status, resp, body := callProbe(r, ping("f1f2f3f4f5f6f7f8", "10.99.70.3", tgtNode))
+		if status != http.StatusOK || resp.Heard == nil {
+			t.Fatalf("status %d: %s", status, body)
+		}
+		t.Logf("macvlan on eth0: exitCode=%d heard=%v", resp.ExitCode, *resp.Heard)
+	})
+
+	t.Run("without listen heard is null and a failing command is 200", func(t *testing.T) {
+		status, resp, body := callProbe(r, models.ProbeRequest{Node: srcNode, Command: "echo out; echo err >&2; exit 7"})
+		if status != 200 || resp.ExitCode != 7 || resp.Stdout != "out\n" || resp.Stderr != "err\n" || !strings.Contains(body, `"heard":null`) {
+			t.Fatalf("status %d: %s", status, body)
+		}
+		t.Log(body)
+	})
+
+	t.Run("container is locked down", func(t *testing.T) {
+		status, resp, body := callProbe(r, models.ProbeRequest{Node: srcNode,
+			Command: "grep -E 'CapEff|CapBnd|NoNewPrivs' /proc/self/status; touch /x 2>&1; cat /sys/fs/cgroup/memory.max /sys/fs/cgroup/pids.max"})
+		for _, s := range []string{"CapEff:\t0000000000002000", "CapBnd:\t0000000000002000", "NoNewPrivs:\t1", "Read-only file system", "134217728", "64"} {
+			if status != 200 || !strings.Contains(resp.Stdout, s) {
+				t.Fatalf("status %d, missing %q: %s", status, s, body)
+			}
+		}
+	})
+
+	t.Run("timeout is 504 and removes both", func(t *testing.T) {
+		req := ping("0102030405060708", "10.99.51.3", tgtNode)
+		req.Command, req.TimeoutSeconds = "sleep 30", 2
+		status, _, body := callProbe(r, req)
+		if status != http.StatusGatewayTimeout || leftProbes(t) != "" {
+			t.Fatalf("status %d, left %q: %s", status, leftProbes(t), body)
+		}
+		t.Log(status, body)
+	})
+
+	t.Run("client gone removes both", func(t *testing.T) {
+		srv := httptest.NewServer(r)
+		defer srv.Close()
+		ctx, cancel := context.WithCancel(context.Background())
+		req := ping("1112131415161718", "10.99.51.3", tgtNode)
+		req.Command = "sleep 60"
+		body, _ := json.Marshal(req)
+		httpReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/api/v1/labs/"+probeLab+"/probe", bytes.NewReader(body))
+		done := make(chan struct{})
+		go func() { _, _ = http.DefaultClient.Do(httpReq); close(done) }()
+		waitFor(t, func() bool { return len(strings.Fields(leftProbes(t))) == 2 })
+		cancel()
+		<-done
+		waitFor(t, func() bool { return leftProbes(t) == "" })
+	})
+
+	t.Run("node outside the lab or stopped is 404", func(t *testing.T) {
+		dockerOut(t, "run", "-d", "--name", "zz-probe-stranger", "--label", "containerlab=zz-other", "--entrypoint", "sleep", image, "60")
+		defer dockerOut(t, "rm", "-f", "zz-probe-stranger")
+		dockerOut(t, "create", "--name", "zz-probe-stopped", "--label", "containerlab="+probeLab, "--label", "clab-owner=zz-owner", "--entrypoint", "sleep", image, "60")
+		defer dockerOut(t, "rm", "-f", "zz-probe-stopped")
+		for _, node := range []string{"zz-probe-stranger", "zz-probe-stopped", "zz-probe-nothing"} {
+			for _, req := range []models.ProbeRequest{{Node: node, Command: "true"}, ping("2122232425262728", "10.99.51.3", node)} {
+				if status, _, body := callProbe(r, req); status != http.StatusNotFound {
+					t.Fatalf("%s: status %d: %s", node, status, body)
+				}
+			}
+		}
+		if left := leftProbes(t); left != "" {
+			t.Fatalf("left: %s", left)
+		}
+	})
+
+	t.Run("no image is 501", func(t *testing.T) {
+		defer func() { config.AppConfig.ProbeImage = image }()
+		for _, missing := range []string{"", "zz-no-such-image:latest"} {
+			config.AppConfig.ProbeImage = missing
+			if status, _, body := callProbe(r, ping("3132333435363738", "10.99.51.3", tgtNode)); status != http.StatusNotImplemented {
+				t.Fatalf("image %q: status %d: %s", missing, status, body)
+			}
+		}
+	})
+
+	t.Run("left-over probes are removed at start", func(t *testing.T) {
+		dockerOut(t, "run", "-d", "--name", "zz-probe-leftover", "--label", "ng.probe=1", "--entrypoint", "sleep", image, "60")
+		if err := clab.NewService().RemoveProbeContainers(context.Background()); err != nil || leftProbes(t) != "" {
+			t.Fatalf("err %v, left %q", err, leftProbes(t))
+		}
+	})
+
+	// Half are honest, half ping an address on another node while the same target listens.
+	t.Run("20 at once", func(t *testing.T) {
+		const n = 20
+		times := make([]time.Duration, n)
+		var wg sync.WaitGroup
+		start := time.Now()
+		for i := range n {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				ip, honest := "10.99.51.3", i%2 == 0
+				if !honest {
+					ip = "10.99.9.9"
+				}
+				began := time.Now()
+				status, resp, body := callProbe(r, ping(fmt.Sprintf("4142434445%06x", i), ip, tgtNode))
+				times[i] = time.Since(began)
+				if status != 200 || resp.ExitCode != 0 || resp.Heard == nil || *resp.Heard != honest {
+					t.Errorf("probe %d honest=%v: status %d: %s", i, honest, status, body)
+				}
+			}()
+		}
+		wg.Wait()
+		total := time.Since(start)
+		for _, honest := range []int{0, 1} {
+			var set []time.Duration
+			for i := honest; i < n; i += 2 {
+				set = append(set, times[i].Round(time.Millisecond))
+			}
+			slices.Sort(set)
+			t.Logf("heard=%v: %v", honest == 0, set)
+		}
+		t.Logf("all %d done in %v", n, total.Round(time.Millisecond))
+		if left := leftProbes(t); left != "" {
+			t.Fatalf("left: %s", left)
+		}
+	})
+}
+
+func lastOctet(t *testing.T, node string) string {
+	t.Helper()
+	ip := dockerOut(t, "inspect", "-f", `{{(index .NetworkSettings.Networks "zz-probe-mgmt").IPAddress}}`, node)
+	return ip[strings.LastIndex(ip, ".")+1:]
+}
+
+func waitFor(t *testing.T, ok func() bool) {
+	t.Helper()
+	for range 100 {
+		if ok() {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Fatal("condition not reached in 10 s")
+}
